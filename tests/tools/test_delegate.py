@@ -69,6 +69,11 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertIn("tasks", props)
         self.assertIn("context", props)
         self.assertIn("toolsets", props)
+        self.assertIn("model", props)
+        self.assertIn("provider", props)
+        task_props = props["tasks"]["items"]["properties"]
+        self.assertIn("model", task_props)
+        self.assertIn("provider", task_props)
         # max_iterations is intentionally NOT exposed to the model — it's
         # config-authoritative via delegation.max_iterations so users get
         # predictable budgets.
@@ -1331,6 +1336,96 @@ class TestDelegationProviderIntegration(unittest.TestCase):
                 self.assertEqual(call.kwargs.get("override_base_url"), "https://openrouter.ai/api/v1")
                 self.assertEqual(call.kwargs.get("override_api_key"), "sk-or-batch")
                 self.assertEqual(call.kwargs.get("override_api_mode"), "chat_completions")
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_batch_mode_can_route_each_child_to_different_model(
+        self, mock_creds, mock_cfg
+    ):
+        mock_cfg.return_value = {"max_iterations": 45}
+        mock_creds.side_effect = [
+            {
+                "model": "gpt-5.5",
+                "provider": "openai-codex",
+                "base_url": "https://chatgpt.com/backend-api/codex",
+                "api_key": "dummy-codex",
+                "api_mode": "codex_responses",
+            },
+            {
+                "model": "gemini-2.5-pro",
+                "provider": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "dummy-gemini",
+                "api_mode": "chat_completions",
+            },
+        ]
+        parent = _make_mock_parent(depth=0)
+
+        with patch("tools.delegate_tool._build_child_agent") as mock_build, \
+             patch("tools.delegate_tool._run_single_child") as mock_run:
+            mock_build.return_value = MagicMock()
+            mock_run.return_value = {
+                "task_index": 0, "status": "completed",
+                "summary": "Done", "api_calls": 1, "duration_seconds": 1.0
+            }
+            tasks = [
+                {"goal": "Implement", "provider": "openai-codex", "model": "gpt-5.5"},
+                {"goal": "Review", "provider": "gemini", "model": "gemini-2.5-pro"},
+            ]
+            delegate_task(tasks=tasks, parent_agent=parent)
+
+        first = mock_build.call_args_list[0].kwargs
+        second = mock_build.call_args_list[1].kwargs
+        self.assertEqual(first["override_provider"], "openai-codex")
+        self.assertEqual(first["model"], "gpt-5.5")
+        self.assertEqual(first["override_api_mode"], "codex_responses")
+        self.assertEqual(second["override_provider"], "gemini")
+        self.assertEqual(second["model"], "gemini-2.5-pro")
+        self.assertEqual(second["override_api_key"], "dummy-gemini")
+        self.assertEqual(mock_creds.call_args_list[0].args[0]["provider"], "openai-codex")
+        self.assertEqual(mock_creds.call_args_list[1].args[0]["provider"], "gemini")
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_single_task_model_provider_override_beats_config(
+        self, mock_creds, mock_cfg
+    ):
+        mock_cfg.return_value = {
+            "max_iterations": 45,
+            "model": "cheap-default",
+            "provider": "openrouter",
+        }
+        mock_creds.return_value = {
+            "model": "gpt-5.5",
+            "provider": "openai-codex",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_key": "dummy-codex",
+            "api_mode": "codex_responses",
+        }
+        parent = _make_mock_parent(depth=0)
+
+        with patch("tools.delegate_tool._build_child_agent") as mock_build, \
+             patch("tools.delegate_tool._run_single_child") as mock_run:
+            mock_build.return_value = MagicMock()
+            mock_run.return_value = {
+                "task_index": 0,
+                "status": "completed",
+                "summary": "Done",
+                "api_calls": 1,
+                "duration_seconds": 1.0,
+            }
+            delegate_task(
+                goal="Implement",
+                provider="openai-codex",
+                model="gpt-5.5",
+                parent_agent=parent,
+            )
+
+        effective_cfg = mock_creds.call_args.args[0]
+        self.assertEqual(effective_cfg["provider"], "openai-codex")
+        self.assertEqual(effective_cfg["model"], "gpt-5.5")
+        self.assertEqual(mock_build.call_args.kwargs["model"], "gpt-5.5")
+        self.assertEqual(mock_build.call_args.kwargs["override_provider"], "openai-codex")
 
     @patch("tools.delegate_tool._load_config")
     @patch("tools.delegate_tool._resolve_delegation_credentials")
